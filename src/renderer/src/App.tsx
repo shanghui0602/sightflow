@@ -10,7 +10,48 @@ interface LogEntry {
 }
 
 type EngineStatus = 'idle' | 'running' | 'error'
-type SettingsSection = 'base' | 'agent'
+type SettingsSection = 'base' | 'agent' | 'knowledge'
+
+interface KnowledgeSourceInfo {
+  name: string
+  chunkCount: number
+  charCount: number
+  importedAt: string
+}
+
+interface KnowledgeStatusInfo {
+  enabled: boolean
+  sourceCount: number
+  chunkCount: number
+  updatedAt: string | null
+  sources: KnowledgeSourceInfo[]
+}
+
+interface MemoryOverviewItem {
+  contact: string
+  messageCount: number
+  hasSummary: boolean
+  hasProfile: boolean
+  updatedAt: string
+}
+
+interface MemoryMessage {
+  role: 'them' | 'me'
+  text: string
+  ts: number
+}
+
+interface MemoryDetail {
+  contact: string
+  summary: string
+  customerProfile: string
+  profileUpdatedAt: string
+  messages: MemoryMessage[]
+  updatedAt: string
+}
+
+
+
 type AppType = 'wechat' | 'wework' | 'dingtalk' | 'lark' | 'slack' | 'telegram' | 'generic'
 
 type CaptureStrategy = 'auto' | 'vlm' | 'box-select'
@@ -133,9 +174,11 @@ interface AppSettings {
   }
   defaultCaptureStrategy: CaptureStrategy
   capture: Partial<Record<AppType, PerAppCapture>>
+  memoryEnabled?: boolean
 }
 
 const BUILTIN_PROVIDER_CATALOG: ProviderCatalogItem[] = [
+
   {
     id: 'doubao',
     name: '豆包 Seed',
@@ -617,11 +660,24 @@ function SettingsWindow(): React.JSX.Element {
         >
           智能体
         </button>
+        <button
+          className={`settings-nav-item ${section === 'knowledge' ? 'active' : ''}`}
+          onClick={() => setSection('knowledge')}
+        >
+          知识库
+        </button>
       </aside>
 
       <main className="settings-main">
-        {section === 'base' ? <SettingsPanel /> : <AgentPanel />}
+        {section === 'base' ? (
+          <SettingsPanel />
+        ) : section === 'agent' ? (
+          <AgentPanel />
+        ) : (
+          <KnowledgePanel />
+        )}
       </main>
+
     </div>
   )
 }
@@ -959,7 +1015,534 @@ function AgentPanel(): React.JSX.Element {
   )
 }
 
+function KnowledgePanel(): React.JSX.Element {
+  const [status, setStatus] = useState<KnowledgeStatusInfo | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+
+  // 会话记忆（方案 C）状态
+  const [memoryEnabled, setMemoryEnabled] = useState(true)
+  const [memoryItems, setMemoryItems] = useState<MemoryOverviewItem[]>([])
+  const [memoryBusy, setMemoryBusy] = useState(false)
+  // 会话详情弹窗
+  const [detail, setDetail] = useState<MemoryDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [profileBusy, setProfileBusy] = useState(false)
+
+
+  const loadStatus = useCallback(async () => {
+    const result = (await window.electron?.invoke('knowledge:status')) as
+      | { success: boolean; status?: KnowledgeStatusInfo; error?: string }
+      | undefined
+    if (result?.success && result.status) {
+      setStatus(result.status)
+    }
+    setLoading(false)
+  }, [])
+
+  const loadMemory = useCallback(async () => {
+    const settings = (await window.electron?.invoke('settings:getAll')) as AppSettings | undefined
+    setMemoryEnabled(settings?.memoryEnabled !== false)
+    const result = (await window.electron?.invoke('memory:overview')) as
+      | { success: boolean; overview?: { items: MemoryOverviewItem[] }; error?: string }
+      | undefined
+    if (result?.success && result.overview) {
+      setMemoryItems(result.overview.items)
+    }
+  }, [])
+
+  const handleToggleMemory = useCallback(async () => {
+    const next = !memoryEnabled
+    setMemoryEnabled(next)
+    await window.electron?.invoke('settings:set', { memoryEnabled: next })
+    const settings = (await window.electron?.invoke('settings:getAll')) as AppSettings
+    await window.electron?.invoke('engine:updateConfig', settings)
+    showToast(next ? '已开启对话记忆' : '已关闭对话记忆', 'success')
+  }, [memoryEnabled])
+
+  const handleClearOneMemory = useCallback(async (contact: string) => {
+    setMemoryBusy(true)
+    try {
+      const result = (await window.electron?.invoke('memory:clearOne', contact)) as
+        | { success: boolean; overview?: { items: MemoryOverviewItem[] }; error?: string }
+        | undefined
+      if (result?.success && result.overview) {
+        setMemoryItems(result.overview.items)
+        showToast('已清空该联系人记忆', 'success')
+      } else {
+        showToast(`清空失败: ${result?.error || ''}`, 'error')
+      }
+    } finally {
+      setMemoryBusy(false)
+    }
+  }, [])
+
+  const handleClearAllMemory = useCallback(async () => {
+    setMemoryBusy(true)
+    try {
+      const result = (await window.electron?.invoke('memory:clearAll')) as
+        | { success: boolean; overview?: { items: MemoryOverviewItem[] }; error?: string }
+        | undefined
+      if (result?.success && result.overview) {
+        setMemoryItems(result.overview.items)
+        showToast('已清空全部对话记忆', 'success')
+      } else {
+        showToast(`清空失败: ${result?.error || ''}`, 'error')
+      }
+    } finally {
+      setMemoryBusy(false)
+    }
+  }, [])
+
+  const handleOpenDetail = useCallback(async (contact: string) => {
+    setDetailLoading(true)
+    setDetail({ contact, summary: '', customerProfile: '', profileUpdatedAt: '', messages: [], updatedAt: '' })
+    try {
+      const result = (await window.electron?.invoke('memory:getDetail', contact)) as
+        | { success: boolean; detail?: MemoryDetail; error?: string }
+        | undefined
+      if (result?.success && result.detail) {
+        setDetail(result.detail)
+      } else {
+        showToast(`加载失败: ${result?.error || ''}`, 'error')
+        setDetail(null)
+      }
+    } finally {
+      setDetailLoading(false)
+    }
+  }, [])
+
+  const handleRefreshProfile = useCallback(async () => {
+    if (!detail) return
+    setProfileBusy(true)
+    try {
+      const result = (await window.electron?.invoke('memory:refreshProfile', detail.contact)) as
+        | { success: boolean; detail?: MemoryDetail; error?: string }
+        | undefined
+      if (result?.success && result.detail) {
+        setDetail(result.detail)
+        await loadMemory()
+        showToast('客户画像已更新', 'success')
+      } else {
+        showToast(`生成失败: ${result?.error || ''}`, 'error')
+      }
+    } finally {
+      setProfileBusy(false)
+    }
+  }, [detail, loadMemory])
+
+  const handleExport = useCallback(async (contact: string) => {
+    const result = (await window.electron?.invoke('memory:export', contact)) as
+      | { success: boolean; filePath?: string; canceled?: boolean; error?: string }
+      | undefined
+    if (result?.canceled) return
+    if (result?.success) {
+      showToast('已导出会话记录', 'success')
+    } else {
+      showToast(`导出失败: ${result?.error || ''}`, 'error')
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadStatus()
+    void loadMemory()
+  }, [loadStatus, loadMemory])
+
+
+
+  const handleImport = useCallback(async () => {
+    setBusy(true)
+    try {
+      const result = (await window.electron?.invoke('knowledge:import')) as
+        | { success: boolean; status?: KnowledgeStatusInfo; error?: string; canceled?: boolean }
+        | undefined
+      if (result?.canceled) return
+      if (result?.success && result.status) {
+        setStatus(result.status)
+        showToast('知识库已更新', 'success')
+      } else {
+        showToast(`导入失败: ${result?.error || ''}`, 'error')
+      }
+    } catch (e: any) {
+      showToast(`导入失败: ${e.message}`, 'error')
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  const handleRemove = useCallback(async (name: string) => {
+    setBusy(true)
+    try {
+      const result = (await window.electron?.invoke('knowledge:remove', name)) as
+        | { success: boolean; status?: KnowledgeStatusInfo; error?: string }
+        | undefined
+      if (result?.success && result.status) {
+        setStatus(result.status)
+        showToast('已删除', 'success')
+      } else {
+        showToast(`删除失败: ${result?.error || ''}`, 'error')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  const handleClear = useCallback(async () => {
+    setBusy(true)
+    try {
+      const result = (await window.electron?.invoke('knowledge:clear')) as
+        | { success: boolean; status?: KnowledgeStatusInfo; error?: string }
+        | undefined
+      if (result?.success && result.status) {
+        setStatus(result.status)
+        showToast('知识库已清空', 'success')
+      } else {
+        showToast(`清空失败: ${result?.error || ''}`, 'error')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  const sources = status?.sources || []
+
+  return (
+    <div className="settings-page slide-up">
+      <div className="settings-page-header">
+        <div>
+          <h1>知识库</h1>
+          <p>上传文本资料作为回复参考。本地关键词检索，无需额外配置、不影响回复速度。支持 txt / md / json / csv。</p>
+
+        </div>
+      </div>
+
+      <div className="card base-settings-card">
+        <div className="card-title">知识库文件</div>
+
+        <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+          <button className="btn btn-primary" onClick={handleImport} disabled={busy} style={{ flex: 1 }}>
+            {busy ? '处理中...' : '上传知识库'}
+          </button>
+          {sources.length > 0 ? (
+            <button className="btn btn-secondary" onClick={handleClear} disabled={busy}>
+              清空全部
+            </button>
+          ) : null}
+        </div>
+
+        {loading ? (
+          <div className="form-hint">加载中...</div>
+        ) : sources.length === 0 ? (
+          <div className="provider-empty">尚未上传任何知识库文件。</div>
+        ) : (
+          <>
+            <div className="form-hint" style={{ marginBottom: 8 }}>
+              共 {status?.sourceCount || 0} 个文件 · {status?.chunkCount || 0} 个知识片段
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {sources.map((source) => (
+                <div
+                  key={source.name}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '10px 12px',
+                    border: '1px solid rgba(148,163,184,0.2)',
+                    borderRadius: 8,
+                    gap: 8
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {source.name}
+                    </div>
+                    <div className="form-hint" style={{ marginTop: 2 }}>
+                      {source.chunkCount} 片段 · {source.charCount} 字
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => handleRemove(source.name)}
+                    disabled={busy}
+                    style={{ whiteSpace: 'nowrap' }}
+                  >
+                    删除
+                  </button>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className="card base-settings-card" style={{ marginTop: 16 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div className="card-title" style={{ marginBottom: 4 }}>
+              对话记忆
+            </div>
+            <div className="form-hint">
+              记住跨屏/更早的对话，按联系人保存并在回复时注入上下文；长对话会自动摘要。仅一对一私聊。
+            </div>
+          </div>
+          <button
+            className={memoryEnabled ? 'btn btn-primary' : 'btn btn-secondary'}
+            onClick={handleToggleMemory}
+            style={{ whiteSpace: 'nowrap' }}
+          >
+            {memoryEnabled ? '已开启' : '已关闭'}
+          </button>
+        </div>
+
+        {memoryEnabled ? (
+          <div style={{ marginTop: 12 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 8
+              }}
+            >
+              <div className="form-hint">
+                已记录 {memoryItems.length} 位联系人
+              </div>
+              {memoryItems.length > 0 ? (
+                <button
+                  className="btn btn-secondary"
+                  onClick={handleClearAllMemory}
+                  disabled={memoryBusy}
+                >
+                  清空全部记忆
+                </button>
+              ) : null}
+            </div>
+
+            {memoryItems.length === 0 ? (
+              <div className="provider-empty">暂无对话记忆。运行后会自动按联系人积累。</div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {memoryItems.map((item) => (
+                  <div
+                    key={item.contact}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '10px 12px',
+                      border: '1px solid rgba(148,163,184,0.2)',
+                      borderRadius: 8,
+                      gap: 8
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        {item.contact}
+                      </div>
+                      <div className="form-hint" style={{ marginTop: 2 }}>
+                        {item.messageCount} 条消息{item.hasSummary ? ' · 含摘要' : ''}
+                        {item.hasProfile ? ' · 含画像' : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, whiteSpace: 'nowrap' }}>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => handleOpenDetail(item.contact)}
+                        disabled={memoryBusy}
+                      >
+                        查看
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => handleClearOneMemory(item.contact)}
+                        disabled={memoryBusy}
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      {detail ? (
+        <div
+          onClick={() => setDetail(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: 24
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="card"
+            style={{
+              width: 'min(640px, 100%)',
+              maxHeight: '82vh',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+              overflow: 'hidden'
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8
+              }}
+            >
+              <div className="card-title" style={{ margin: 0 }}>
+                {detail.contact}
+              </div>
+              <button className="btn btn-secondary" onClick={() => setDetail(null)}>
+                关闭
+              </button>
+            </div>
+
+            {detailLoading ? (
+              <div className="form-hint">加载中...</div>
+            ) : (
+              <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {/* 客户需求画像 */}
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: 6
+                    }}
+                  >
+                    <div style={{ fontWeight: 600 }}>客户需求画像</div>
+                    <button
+                      className="btn btn-secondary"
+                      onClick={handleRefreshProfile}
+                      disabled={profileBusy}
+                    >
+                      {profileBusy ? '生成中...' : '刷新画像'}
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      whiteSpace: 'pre-wrap',
+                      padding: '10px 12px',
+                      border: '1px solid rgba(148,163,184,0.2)',
+                      borderRadius: 8,
+                      fontSize: 13,
+                      lineHeight: 1.6,
+                      color: detail.customerProfile ? undefined : '#94a3b8'
+                    }}
+                  >
+                    {detail.customerProfile || '暂无画像。点击「刷新画像」让 AI 根据对话生成。'}
+                  </div>
+                </div>
+
+                {/* 历史摘要 */}
+                {detail.summary ? (
+                  <div>
+                    <div style={{ fontWeight: 600, marginBottom: 6 }}>历史摘要</div>
+                    <div
+                      style={{
+                        whiteSpace: 'pre-wrap',
+                        padding: '10px 12px',
+                        border: '1px solid rgba(148,163,184,0.2)',
+                        borderRadius: 8,
+                        fontSize: 13,
+                        lineHeight: 1.6
+                      }}
+                    >
+                      {detail.summary}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* 最近消息 */}
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    最近消息（{detail.messages.length}）
+                  </div>
+                  {detail.messages.length === 0 ? (
+                    <div className="form-hint">暂无消息记录。</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {detail.messages.map((msg, i) => (
+                        <div
+                          key={i}
+                          style={{
+                            display: 'flex',
+                            justifyContent: msg.role === 'me' ? 'flex-end' : 'flex-start'
+                          }}
+                        >
+                          <div
+                            style={{
+                              maxWidth: '78%',
+                              padding: '7px 11px',
+                              borderRadius: 10,
+                              fontSize: 13,
+                              lineHeight: 1.5,
+                              whiteSpace: 'pre-wrap',
+                              background:
+                                msg.role === 'me'
+                                  ? 'rgba(52,211,153,0.18)'
+                                  : 'rgba(148,163,184,0.16)'
+                            }}
+                          >
+                            {msg.text}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => handleExport(detail.contact)}
+                disabled={detailLoading}
+              >
+                导出 txt
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function ProviderFieldInput({
+
+
   field,
   value,
   onChange
@@ -968,6 +1551,7 @@ function ProviderFieldInput({
   value: string
   onChange: (value: string) => void
 }): React.JSX.Element {
+
   return (
     <div className="form-group">
       <label className="form-label">

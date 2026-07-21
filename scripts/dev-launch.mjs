@@ -15,9 +15,17 @@ if (process.platform === 'win32') {
   }
 }
 
+// 剥掉 ELECTRON_RUN_AS_NODE：若该变量为真，Electron 会以纯 Node 模式启动，
+// 导致主进程里 electron.app 为 undefined（@electron-toolkit/utils 读 isPackaged 时崩溃）。
+// 在派生 electron-vite 之前清掉，保证开发模式下 Electron 以 GUI 运行时启动。
+const env = { ...process.env }
+delete env.ELECTRON_RUN_AS_NODE
+
 const child = spawn('electron-vite', ['dev'], {
   stdio: 'inherit',
-  shell: true
+  shell: true,
+  env
 })
+
 
 child.on('exit', (code) => process.exit(code ?? 0))

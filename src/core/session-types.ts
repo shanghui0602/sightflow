@@ -5,7 +5,12 @@ export interface ProviderInput {
   appType: AppType
   currentContact?: string
   ocrText?: string
+  /** 从知识库检索出的参考片段（已拼接好的文本），由主进程在调用 provider 前注入 */
+  knowledge?: string
+  /** 与当前联系人的历史对话上下文（摘要 + 最近若干条），由主进程在调用 provider 前注入 */
+  history?: string
 }
+
 
 export type ProviderEvent =
   | { type: 'thinking'; content: string }

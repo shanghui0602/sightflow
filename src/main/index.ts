@@ -1,4 +1,5 @@
-import { app, shell, BrowserWindow, ipcMain, desktopCapturer } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, desktopCapturer, dialog } from 'electron'
+
 import { join } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import icon from '../../resources/icon.png?asset'
@@ -32,7 +33,30 @@ import {
   startSkillServer,
   stopSkillServer
 } from './skill-server'
+import {
+  clearKnowledge,
+  getKnowledgeStatus,
+  importKnowledgeFile,
+  invalidateKnowledgeCache,
+  removeKnowledgeSource
+} from './knowledge-store'
+import { KnowledgeProviderAdapter } from './knowledge-provider'
+import {
+  clearAllConversations,
+  clearConversation,
+  getConversationOverview,
+  getConversationDetail,
+  refreshProfile,
+  exportConversationText,
+  invalidateConversationCache,
+  migrateMergeDuplicateContacts
+} from './conversation-store'
+
+import { writeFile as writeFileMain } from 'node:fs/promises'
+
+
 const StoreClass = typeof Store === 'function' ? Store : ((Store as any).default as typeof Store)
+
 
 const FIXED_ARK_MODEL = 'doubao-seed-2-0-lite-260215'
 const FIXED_ARK_BASE_URL = 'https://ark.cn-beijing.volces.com/api/v3'
@@ -57,6 +81,8 @@ interface AppSettings {
   defaultCaptureStrategy: CaptureStrategy
   // 每个 appType 独立保存的策略 + 框选区域
   capture: Partial<Record<AppType, PerAppCapture>>
+  // 会话记忆（方案 C）：是否记住跨屏/更早的对话并注入上下文
+  memoryEnabled: boolean
 }
 
 type ProviderConfigFieldType = 'text' | 'password' | 'url' | 'select' | 'textarea'
@@ -358,6 +384,11 @@ app.whenReady().then(async () => {
   // 检查和请求 macOS 需要的权限
   await checkAndRequestPermissions()
 
+  // 一次性迁移：把历史上因联系人名变体（如带未读数）被拆成多份的会话记录合并到一起。
+  // 幂等，失败静默，不阻断启动。
+  void migrateMergeDuplicateContacts()
+
+
   // Default open or close DevTools by F12 in development
   // and ignore CommandOrControl + R in production.
   // see https://github.com/alex8088/electron-toolkit/tree/master/packages/utils
@@ -600,8 +631,146 @@ app.whenReady().then(async () => {
     return await runVlmParallelTest(apiKey, 'wechat')
   })
 
+  // ── 知识库 IPC ──
+  ipcMain.handle('knowledge:status', async () => {
+    try {
+      const status = await getKnowledgeStatus()
+      return { success: true, status }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('knowledge:import', async () => {
+    try {
+      const result = await dialog.showOpenDialog({
+        title: '选择知识库文件',
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: '文本知识库', extensions: ['txt', 'md', 'markdown', 'json', 'csv'] }]
+      })
+      if (result.canceled || result.filePaths.length === 0) {
+        return { success: false, canceled: true }
+      }
+
+      // 知识库改用本地词法检索，上传不再需要 API Key
+      for (const filePath of result.filePaths) {
+        await importKnowledgeFile(filePath)
+      }
+
+      invalidateKnowledgeCache()
+      return { success: true, status: await getKnowledgeStatus() }
+
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('knowledge:remove', async (_event, name: string) => {
+    try {
+      const status = await removeKnowledgeSource(name)
+      invalidateKnowledgeCache()
+      return { success: true, status }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('knowledge:clear', async () => {
+    try {
+      const status = await clearKnowledge()
+      invalidateKnowledgeCache()
+      return { success: true, status }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  // ── 会话记忆 IPC（方案 C） ──
+  ipcMain.handle('memory:overview', async () => {
+    try {
+      const overview = await getConversationOverview()
+      return { success: true, overview }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('memory:clearOne', async (_event, contact: string) => {
+    try {
+      await clearConversation(contact)
+      invalidateConversationCache()
+      return { success: true, overview: await getConversationOverview() }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  ipcMain.handle('memory:clearAll', async () => {
+    try {
+      await clearAllConversations()
+      invalidateConversationCache()
+      return { success: true, overview: await getConversationOverview() }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  // 查看单个联系人的完整会话记录（摘要 + 客户画像 + 全部最近消息）
+  ipcMain.handle('memory:getDetail', async (_event, contact: string) => {
+    try {
+      const detail = await getConversationDetail(contact)
+      return { success: true, detail }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  // 立即重新生成客户需求画像（面板"刷新画像"按钮）
+  ipcMain.handle('memory:refreshProfile', async (_event, contact: string) => {
+    try {
+      const apiKey = normalizeSettings(settingsStore.store).vision.apiKey
+      if (!apiKey) {
+        return { success: false, error: '请先在设置中填写视觉接口密钥' }
+      }
+      const client = new AIClient({
+        apiKey,
+        model: FIXED_ARK_MODEL,
+        baseURL: FIXED_ARK_BASE_URL
+      })
+      const profile = await refreshProfile(contact, (text) =>
+        client.generateCustomerProfile(text)
+      )
+      const detail = await getConversationDetail(contact)
+      return { success: true, profile, detail }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
+  // 导出单个联系人的会话记录为纯文本文件（工作人员存档）
+  ipcMain.handle('memory:export', async (_event, contact: string) => {
+    try {
+      const text = await exportConversationText(contact)
+      const safeName = (contact || 'conversation').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)
+      const result = await dialog.showSaveDialog({
+        title: '导出会话记录',
+        defaultPath: `${safeName}.txt`,
+        filters: [{ name: '文本文件', extensions: ['txt'] }]
+      })
+      if (result.canceled || !result.filePath) {
+        return { success: false, canceled: true }
+      }
+      await writeFileMain(result.filePath, text, 'utf8')
+      return { success: true, filePath: result.filePath }
+    } catch (error: any) {
+      return { success: false, error: error?.message || String(error) }
+    }
+  })
+
   // ── Skill HTTP Server（OpenClaw 远程启动 / 暂停接入点） ──
+
   startSkillServer(skillEngineController)
+
 
   createWindow()
 
@@ -680,7 +849,12 @@ async function startEngineCore(rawConfig?: any): Promise<SkillStartResult> {
       provider = loaded.provider
     }
 
+    // 知识库 + 会话记忆包装：每轮 provider 调用前检索知识库片段、并按联系人注入历史对话上下文。
+    // 知识库为空时检索零开销透传；记忆开关关闭时跳过记忆逻辑，均不影响回复速度。
+    provider = new KnowledgeProviderAdapter(provider, settings.vision.apiKey, 4, settings.memoryEnabled)
+
     const mainWindow = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed()) ?? null
+
     const log = (type: 'thinking' | 'reply' | 'skip' | 'error', content: string): void => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('engine:log', { type, content })
@@ -946,7 +1120,9 @@ function normalizeSettings(raw: any): AppSettings {
       config: rawProviderConfig
     },
     defaultCaptureStrategy: coerceStrategy(raw?.defaultCaptureStrategy, 'auto'),
-    capture: normalizeCapture(raw?.capture)
+    capture: normalizeCapture(raw?.capture),
+    // 默认开启会话记忆；仅当显式存为 false 时关闭
+    memoryEnabled: raw?.memoryEnabled !== false
   }
 }
 

@@ -40,8 +40,12 @@ export function createProvider(context) {
           screenshot: input.screenshot,
           apiKey,
           model: providerConfig.model || DEFAULT_MODEL,
-          systemPrompt: providerConfig.systemPrompt || DEFAULT_PROMPT
+          systemPrompt: providerConfig.systemPrompt || DEFAULT_PROMPT,
+          knowledge: input.knowledge || '',
+          history: input.history || ''
         })
+
+
 
         if (!reply || reply.trim() === '[SKIP]') {
           yield { type: 'skip' }
@@ -60,11 +64,26 @@ export function createProvider(context) {
   }
 }
 
-async function requestReply({ screenshot, apiKey, model, systemPrompt }) {
+async function requestReply({ screenshot, apiKey, model, systemPrompt, knowledge, history }) {
+  let effectiveSystemPrompt = systemPrompt
+
+  // 历史对话上下文拼进 system prompt，让模型"记得"屏幕外/更早的对话
+  if (history && history.trim()) {
+    effectiveSystemPrompt +=
+      `\n\n## 历史对话上下文\n以下是你与该联系人之前的对话（含摘要与最近消息），用于保持上下文连贯。请结合这些信息理解对方意图，但回复仍以截图中的最新消息为准，不要重复或复述历史内容：\n${history.trim()}`
+  }
+
+  // 知识库片段拼进 system prompt，作为回复时的参考资料
+  if (knowledge && knowledge.trim()) {
+    effectiveSystemPrompt +=
+      `\n\n## 参考知识库\n以下是与当前对话相关的参考资料，回复时请优先依据这些内容，但不要原样复制、不要提及"参考知识库"或"资料"等字样：\n${knowledge.trim()}`
+  }
+
+
   const body = {
     model,
     messages: [
-      { role: 'system', content: systemPrompt },
+      { role: 'system', content: effectiveSystemPrompt },
       {
         role: 'user',
         content: [
@@ -76,6 +95,7 @@ async function requestReply({ screenshot, apiKey, model, systemPrompt }) {
     thinking: { type: 'disabled' },
     stream: false
   }
+
 
   const response = await fetch(`${DEFAULT_BASE_URL}/chat/completions`, {
     method: 'POST',
